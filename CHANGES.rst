@@ -25,9 +25,10 @@ New Features
   of the size; so are cuts too close together for the browser's 32 bit
   floats to tell apart. A stretch applied in the browser, such as the
   default ``AsinhStretch``, is drawn in 256 even steps between the cuts,
-  so it shows fewer shades at the faint end than it did. Data edited in
-  place is not shown until ``load_image`` is called again. Removing
-  catalogs no longer sends the image either. [#244]
+  so it shows fewer shades at the faint end than it did. After editing
+  data in place, call ``load_image`` again: until then the picture may mix
+  values from before and after the edit. Removing catalogs no longer sends
+  the image either. [#244]
 
 Bug Fixes
 ---------

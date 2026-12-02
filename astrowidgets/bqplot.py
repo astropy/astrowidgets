@@ -745,8 +745,9 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
         front end cannot apply, the cuts and the stretch are applied to
         the pixels here, and the result sent, each time either changes.
 
-        The pixels sent are a copy made when this is called, so data
-        edited afterwards is not on the screen until it is loaded again.
+        Data edited in place has to be loaded again. Until it is, the
+        front end may hold pixels from before the edit while the limits,
+        and any pixels sent since, come from the data as it is now.
 
         Parameters
         ----------
