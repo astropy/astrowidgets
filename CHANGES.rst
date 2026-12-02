@@ -15,6 +15,21 @@ New Features
   defaults to decimal degrees; set ``sky_coordinate_format`` to
   ``'sexagesimal'`` for the previous display. [#222]
 
+- The bqplot ``ImageWidget`` no longer sends the whole image to the
+  browser each time the cuts, stretch or colormap change. The pixels are
+  sent once, when an image is loaded, and the cuts and stretch are applied
+  in the browser, through the limits and the colors of the color scale. A
+  stretch too steep to be drawn that way without banding, such as
+  ``SqrtStretch`` or the default ``LogStretch``, is still applied to the
+  pixels and sent when the cuts or stretch change, but as 8 bit, a quarter
+  of the size; so are cuts too close together for the browser's 32 bit
+  floats to tell apart. A stretch applied in the browser, such as the
+  default ``AsinhStretch``, is drawn in 256 even steps between the cuts,
+  so it shows fewer shades at the faint end than it did. After editing
+  data in place, call ``load_image`` again: until then the picture may mix
+  values from before and after the edit. Removing catalogs no longer sends
+  the image either. [#244]
+
 Bug Fixes
 ---------
 
