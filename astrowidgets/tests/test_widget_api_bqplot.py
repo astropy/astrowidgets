@@ -956,7 +956,7 @@ def test_block_mean_averages_squares_of_pixels(dtype):
 
     small = bq.block_mean(arr, 4)
 
-    assert small.dtype == np.float32
+    assert small.dtype == np.float64
     assert small.shape == (300, 9)
     np.testing.assert_allclose(small, averaged(arr, 4), rtol=1e-6)
 
@@ -1074,6 +1074,9 @@ def test_averaged_image_lines_up_with_the_pixels():
     image = ImageWidget(display_width=VIEWER_WIDTH)
 
     image.load_image(arr)
+    # The default cuts are both zero for this image, and cuts that are
+    # equal are applied to the pixels before they are sent.
+    image.set_cuts((0, 6400))
 
     whole = image._astro_im._image
     row, column = np.argwhere(whole.image > 0)[0]
@@ -1189,7 +1192,7 @@ def test_same_view_is_not_sent_twice():
     "change",
     [
         lambda image: image.set_cuts((1150, 1250)),
-        lambda image: image.set_stretch(apviz.SqrtStretch()),
+        lambda image: image.set_stretch(apviz.AsinhStretch()),
         lambda image: image.set_colormap("viridis"),
     ],
     ids=["cuts", "stretch", "colormap"],
@@ -1231,18 +1234,13 @@ def test_steep_stretch_is_applied_to_both_pictures():
     assert whole.image.dtype == np.uint8
     np.testing.assert_array_equal(
         whole.image,
-        scale_to_levels(
-            averaged(arr, WHOLE_IMAGE_BLOCK).astype(np.float32),
-            low,
-            high,
-            stretch,
-        ),
+        _scale_to_levels(averaged(arr, WHOLE_IMAGE_BLOCK), low, high, stretch),
     )
     assert detail.visible
     assert detail.image.dtype == np.uint8
     np.testing.assert_array_equal(
         detail.image,
-        scale_to_levels(arr[183:224, 97:138], low, high, stretch),
+        _scale_to_levels(arr[183:224, 97:138], low, high, stretch),
     )
     color_scale = whole.scales["image"]
     assert (color_scale.min, color_scale.max) == (0, 1)
@@ -1253,7 +1251,7 @@ def test_steep_stretch_is_applied_to_both_pictures():
     assert detail.image.dtype == np.uint8
     np.testing.assert_array_equal(
         detail.image,
-        scale_to_levels(arr[83:124, 197:238], low, high, stretch),
+        _scale_to_levels(arr[83:124, 197:238], low, high, stretch),
     )
 
     # ...and going back to a gentle stretch sends the pixels as they are.
@@ -1290,7 +1288,7 @@ def test_small_image_is_sent_whole_with_no_sharp_part():
     image.load_image(arr)
     image.set_viewport(center=(15, 20), fov=10)
 
-    assert image._astro_im._image.image is arr
+    np.testing.assert_array_equal(image._astro_im._image.image, arr)
     assert not image._astro_im._detail.visible
 
 

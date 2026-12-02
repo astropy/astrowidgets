@@ -30,6 +30,18 @@ New Features
   values from before and after the edit. Removing catalogs no longer sends
   the image either. [#244]
 
+- The bqplot ``ImageWidget`` no longer sends every pixel of a big image to
+  the browser. An image with more pixels than the viewer can show is
+  averaged down to the size of the viewer before it is sent: about 1 MB
+  for the default 500 pixel viewer, where a 4096 x 4096 camera frame was
+  67 MB. When the view is zoomed in, the part of the image on view is sent
+  at the resolution that zoom needs, a moment after the view stops moving,
+  and drawn over the coarser picture of the whole image. Pixel
+  coordinates, markers and the cursor readout are unchanged. A new
+  ``pixel_density`` argument sets how many pixels are sent for each screen
+  pixel of the viewer: the default is 1, and 2 gives a picture as sharp as
+  a high-density screen can show, at four times the data.
+
 Bug Fixes
 ---------
 
