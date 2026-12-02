@@ -19,9 +19,14 @@ New Features
   browser each time the cuts, stretch or colormap change. The pixels are
   sent once, when an image is loaded, and the cuts and stretch are applied
   in the browser, through the limits and the colors of the color scale. A
-  stretch too steep to be drawn that way without banding, such as the
-  default ``LogStretch``, is still applied to the pixels and sent when the
-  cuts or stretch change, but as 8 bit, a quarter of the size. Removing
+  stretch too steep to be drawn that way without banding, such as
+  ``SqrtStretch`` or the default ``LogStretch``, is still applied to the
+  pixels and sent when the cuts or stretch change, but as 8 bit, a quarter
+  of the size; so are cuts too close together for the browser's 32 bit
+  floats to tell apart. A stretch applied in the browser, such as the
+  default ``AsinhStretch``, is drawn in 256 even steps between the cuts,
+  so it shows fewer shades at the faint end than it did. Data edited in
+  place is not shown until ``load_image`` is called again. Removing
   catalogs no longer sends the image either. [#244]
 
 Bug Fixes

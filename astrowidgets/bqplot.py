@@ -78,8 +78,14 @@ class _AstroImage(ipw.VBox):
             layout=layout,
         )
 
+        # Never compressed, whatever bqplot-image-gl's environment variable
+        # says: compressing squeezes each array into 8 bits over its own
+        # range, which is wrong for pixels that the color scale's limits
+        # are still to be applied to.
         self._image = ImageGL(
-            image=np.zeros(shape=[1, 1]), scales=scales_image
+            image=np.zeros(shape=[1, 1]),
+            scales=scales_image,
+            compression="none",
         )
 
         self._figure.marks = (self._image,)
@@ -382,11 +388,11 @@ class _AstroImage(ipw.VBox):
 
 # The number of colors the bqplot-image-gl front end draws an image in: it
 # resamples whatever list of colors it is given to this many.
-LEVELS = 256
+_LEVELS = 256
 
 # The biggest step in brightness, as a fraction of black to white, that a
 # stretch may make from one color to the next and still be built into the
-# colors. Building a stretch in sorts the pixels into `LEVELS` equal bins
+# colors. Building a stretch in sorts the pixels into `_LEVELS` equal bins
 # between the cuts *before* stretching them, so a stretch that is steep
 # somewhere draws everything in one of those bins as a single shade: the
 # default log stretch puts the faintest 0.4% of the range, which it spreads
@@ -394,16 +400,14 @@ LEVELS = 256
 # steeper than this is applied to the pixels instead, which costs sending
 # the image again each time the cuts or the stretch change.
 #
-# The linear stretch steps by 1 / 255, the square root by 0.06 at its
-# steepest and the default log by 0.23.
-MAX_BUILT_IN_STEP = 0.1
-
-# How many rows of an image are scaled at a time, to keep what scaling
-# needs in memory, beyond the 8 bit result, to a few megabytes.
-_ROWS_PER_BAND = 256
+# The linear stretch steps by 1 / 255, the default asinh by 0.013, the
+# square root by 0.063 at its steepest and the default log by 0.23. At
+# 0.05 the square root is applied to the pixels: built into the colors,
+# its first step is 16 of 255 levels of brightness.
+_MAX_BUILT_IN_STEP = 0.05
 
 
-def stretch_fits_in_colors(stretch):
+def _stretch_fits_in_colors(stretch):
     """
     Decide whether a stretch can be built into the colors of an image.
 
@@ -415,18 +419,18 @@ def stretch_fits_in_colors(stretch):
     Returns
     -------
     bool
-        True if the stretch never steps by more than `MAX_BUILT_IN_STEP`
-        from one of the `LEVELS` colors to the next, so that drawing with
+        True if the stretch never steps by more than `_MAX_BUILT_IN_STEP`
+        from one of the `_LEVELS` colors to the next, so that drawing with
         it built into the colors -- see `bqcolors` -- looks the same as
         stretching the pixels.
     """
-    levels = np.asarray(stretch(np.linspace(0, 1, LEVELS)), dtype=float)
+    levels = np.asarray(stretch(np.linspace(0, 1, _LEVELS)), dtype=float)
     if not np.all(np.isfinite(levels)):
         return False
-    return bool(np.max(np.abs(np.diff(levels))) <= MAX_BUILT_IN_STEP)
+    return bool(np.max(np.abs(np.diff(levels))) <= _MAX_BUILT_IN_STEP)
 
 
-def scale_to_levels(data, low, high, stretch):
+def _scale_to_levels(data, low, high, stretch):
     """
     Scale an image to the number of the color each pixel is drawn in.
 
@@ -443,23 +447,51 @@ def scale_to_levels(data, low, high, stretch):
     -------
     `numpy.ndarray`
         The image as uint8, a quarter the size of float32, each pixel the
-        number of the color it is drawn in: the front end has only `LEVELS`
+        number of the color it is drawn in: the front end has only `_LEVELS`
         colors, so nothing that reaches the screen is lost. If the image
         has NaNs, which uint8 cannot hold and which the front end leaves
         undrawn, it is float32 from 0 to 1 instead.
     """
-    data = np.asarray(data)
-    interval = apviz.ManualInterval(low, high)
-    levels = np.empty(data.shape, dtype=np.uint8)
-    for start in range(0, data.shape[0], _ROWS_PER_BAND):
-        rows = slice(start, start + _ROWS_PER_BAND)
-        scaled = stretch(interval(data[rows]))
-        if np.isnan(scaled).any():
-            return np.asarray(stretch(interval(data)), dtype=np.float32)
-        # The front end draws a value from 0 to 1 in color number
-        # floor(256 * value), and the last color for 1 itself.
-        levels[rows] = np.minimum(scaled * LEVELS, LEVELS - 1)
-    return levels
+    # One float32 buffer, filled and then worked on in place. The interval
+    # subtracts in the precision of the data before the result is stored,
+    # so an image that float32 cannot hold is still scaled exactly.
+    scaled = apviz.ManualInterval(low, high)(
+        data, out=np.empty(np.shape(data), dtype=np.float32)
+    )
+    stretch(scaled, out=scaled, clip=True)
+    if np.isnan(scaled).any():
+        return scaled
+    # The front end draws a value from 0 to 1 in color number
+    # floor(256 * value), and the last color for 1 itself.
+    scaled *= _LEVELS
+    np.minimum(scaled, _LEVELS - 1, out=scaled)
+    return scaled.astype(np.uint8)
+
+
+def _cuts_fit_in_float32(low, high):
+    """
+    Decide whether the front end can apply a pair of cut levels itself.
+
+    Parameters
+    ----------
+    low, high : float
+        The pixel values to draw in the first and in the last color.
+
+    Returns
+    -------
+    bool
+        True if the front end, which holds the pixels and these limits as
+        32 bit floats and divides by their difference, can tell `_LEVELS`
+        values apart between them. False if they are not numbers, are
+        equal or reversed, or are closer together than that, as a few
+        counts on top of a large offset are. Such cuts are applied to the
+        pixels instead, as astropy's interval applies them.
+    """
+    biggest = max(abs(low), abs(high))
+    if not biggest <= np.finfo(np.float32).max:
+        # Not numbers, or too big for a 32 bit float.
+        return False
+    return bool(high - low > _LEVELS * np.spacing(np.float32(biggest)))
 
 
 def bqcolors(colormap, reverse=False, stretch=None):
@@ -482,20 +514,20 @@ def bqcolors(colormap, reverse=False, stretch=None):
     Returns
     -------
     list of str
-        `LEVELS` colors, as hex strings.
+        `_LEVELS` colors, as hex strings.
     """
-    levels = np.linspace(0, 1, LEVELS)
+    levels = np.linspace(0, 1, _LEVELS)
     if stretch is not None:
         levels = np.clip(stretch(levels), 0, 1)
 
     # Make a matplotlib colormap object
-    mpl = pyplot.get_cmap(colormap, LEVELS)
+    mpl = pyplot.get_cmap(colormap, _LEVELS)
 
     # Get RGBA colors
     mpl_colors = mpl(levels)
 
     # Convert RGBA to hex
-    bq_colors = [to_hex(mpl_colors[i, :]) for i in range(LEVELS)]
+    bq_colors = [to_hex(mpl_colors[i, :]) for i in range(_LEVELS)]
 
     if reverse:
         bq_colors = bq_colors[::-1]
@@ -534,6 +566,10 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
         # True while the front end holds the pixels of the displayed image
         # as they are, so that they need not be sent again.
         self._front_end_has_pixels = False
+
+        # True while the front end applies the cuts and the stretch: see
+        # ``_update_display``.
+        self._front_end_scales = True
 
         # Inside _batch_update the _apply_* hooks only note, here, that the
         # display needs bringing up to date; it is done once at the end.
@@ -660,22 +696,13 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
         Returns
         -------
         low, high : float
-            The pixel values to draw in the first and in the last color.
-            ``high`` is always above ``low``, and both are finite, whatever
-            the image: the front end divides by their difference.
+            The pixel values to draw in the first and in the last color,
+            as the cuts give them: they may be equal, reversed or not
+            numbers at all. See `_cuts_fit_in_float32`.
         """
         cuts = self.get_cuts(image_label=image_label)
-        low, high = (
-            float(limit) for limit in cuts.get_limits(np.asarray(self._data))
-        )
-        if not (np.isfinite(low) and np.isfinite(high)):
-            # The limits are sent as JSON, which has no NaN or infinity.
-            return 0.0, 1.0
-        if high <= low:
-            # An image of a single value. Draw it in the first color, as
-            # astropy's intervals scale it to zero.
-            return low, low + 1.0
-        return low, high
+        low, high = cuts.get_limits(np.asarray(self._data))
+        return float(low), float(high)
 
     def _colors(self, image_label):
         """
@@ -690,13 +717,13 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
         -------
         list of str
             The colors of the label's stored colormap, with its stored
-            stretch built in if it is one that can be -- see
-            `stretch_fits_in_colors`. If not, the stretch is applied to
-            the pixels instead and the colors are evenly spaced.
+            stretch built in while the front end applies the cuts and
+            stretch. While they are applied to the pixels instead, the
+            colors are evenly spaced.
         """
-        stretch = self.get_stretch(image_label=image_label)
-        if not stretch_fits_in_colors(stretch):
-            stretch = None
+        stretch = None
+        if self._front_end_scales:
+            stretch = self.get_stretch(image_label=image_label)
         return bqcolors(
             self.get_colormap(image_label=image_label), stretch=stretch
         )
@@ -705,16 +732,21 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
         """
         Bring the front end up to date with the settings stored for a label.
 
-        What is sent depends on the stretch -- see `stretch_fits_in_colors`.
+        What is sent depends on the stretch and the cuts -- see
+        `_stretch_fits_in_colors` and `_cuts_fit_in_float32`.
 
-        A stretch that can be built into the colors is: the pixels are sent
-        once, as they are, the cuts become the limits of the color scale
-        and the stretch the spacing of its colors. The front end maps
-        pixel values to colors on the GPU, so after the first time this
-        sends two numbers or a list of colors, never the image.
+        Usually the front end applies both: the pixels are sent once, as
+        they are, the cuts become the limits of the color scale and the
+        stretch the spacing of its colors. The front end maps pixel values
+        to colors on the GPU, so after the first time this sends two
+        numbers or a list of colors, never the image.
 
-        For any other stretch the cuts and the stretch are applied to the
-        pixels here, and the result sent, each time either changes.
+        For a stretch too steep to build into the colors, or cuts the
+        front end cannot apply, the cuts and the stretch are applied to
+        the pixels here, and the result sent, each time either changes.
+
+        The pixels sent are a copy made when this is called, so data
+        edited afterwards is not on the screen until it is loaded again.
 
         Parameters
         ----------
@@ -729,17 +761,22 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
 
         stretch = self.get_stretch(image_label=image_label)
         low, high = self._color_limits(image_label)
+        self._front_end_scales = _stretch_fits_in_colors(
+            stretch
+        ) and _cuts_fit_in_float32(low, high)
 
         with self._astro_im._hold_all_sync():
-            if stretch_fits_in_colors(stretch):
+            if self._front_end_scales:
                 if not self._front_end_has_pixels:
                     # float32 is the one type the front end draws by
                     # value: it reads uint8 as a fraction of 255, converts
                     # float64 itself after it has been sent at twice the
-                    # size, and refuses the rest. A float32 image is not
-                    # copied.
+                    # size, and refuses the rest. Always a copy: handed
+                    # the caller's own array, the image trait would see
+                    # no change when that array is edited and loaded
+                    # again, and send nothing.
                     self._astro_im.set_data(
-                        np.asarray(self._data, dtype=np.float32),
+                        np.array(self._data, dtype=np.float32),
                         reset_view=False,
                     )
                     self._front_end_has_pixels = True
@@ -747,10 +784,10 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
             else:
                 self._front_end_has_pixels = False
                 self._astro_im.set_data(
-                    scale_to_levels(self._data, low, high, stretch),
+                    _scale_to_levels(self._data, low, high, stretch),
                     reset_view=False,
                 )
-                # Both forms scale_to_levels sends run from 0 to 1 as the
+                # Both forms _scale_to_levels sends run from 0 to 1 as the
                 # front end reads them.
                 self._astro_im.set_color_limits(0, 1)
             self._astro_im.set_color(self._colors(image_label))
@@ -876,9 +913,6 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
         image_label : str
             Resolved label whose stored colormap to apply.
         """
-        if self._batching:
-            self._display_is_stale = True
-            return
         self._astro_im.set_color(self._colors(image_label))
 
     def _apply_viewport(self, image_label):

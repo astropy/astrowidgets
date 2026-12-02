@@ -12,9 +12,9 @@ bqplot = pytest.importorskip(
 )
 from astrowidgets.bqplot import (
     ImageWidget,
+    _scale_to_levels,
+    _stretch_fits_in_colors,
     bqcolors,
-    scale_to_levels,
-    stretch_fits_in_colors,
 )
 
 
@@ -45,7 +45,7 @@ def assert_displayed(widget, arr, cuts, stretch=None, colormap="Greys_r"):
     arr = np.asarray(arr)
     low, high = cuts.get_limits(arr)
 
-    if stretch is None or stretch_fits_in_colors(stretch):
+    if stretch is None or _stretch_fits_in_colors(stretch):
         # The pixels as they are, the cuts as the limits of the color
         # scale and the stretch as the spacing of its colors.
         assert image_mark.image.dtype == np.float32
@@ -595,7 +595,7 @@ class TestBQplotWidget(ImageAPITest):
 
         scaled = cuts(arr)
         expected = stretch(scaled)
-        if stretch_fits_in_colors(stretch):
+        if _stretch_fits_in_colors(stretch):
             # A pixel is drawn in the color of the texel it falls in, so
             # it can be off by as much as the stretch changes across that
             # texel.
@@ -832,7 +832,7 @@ def test_stretch_fits_in_colors(stretch, fits):
     somewhere, like the square root or the default log stretch near
     black, cannot be without showing bands.
     """
-    assert stretch_fits_in_colors(stretch) is fits
+    assert _stretch_fits_in_colors(stretch) is fits
 
 
 def test_scale_to_levels_keeps_nans():
@@ -845,7 +845,7 @@ def test_scale_to_levels_keeps_nans():
     arr[5, 2] = np.nan
     stretch = apviz.LogStretch()
 
-    levels = scale_to_levels(arr, 1000, 1400, stretch)
+    levels = _scale_to_levels(arr, 1000, 1400, stretch)
 
     assert levels.dtype == np.float32
     assert np.isnan(levels[5, 2])
