@@ -852,3 +852,532 @@ def test_scale_to_levels_keeps_nans():
     np.testing.assert_allclose(
         levels, stretch(apviz.ManualInterval(1000, 1400)(arr))
     )
+
+
+# ----------------------------------------------------------------------
+# Sending an image at the resolution the screen needs
+#
+# A viewer 50 screen pixels across is used with a 400 x 400 image, so that
+# one screen pixel covers a block of 8 x 8 image pixels when the whole
+# image is on view.
+# ----------------------------------------------------------------------
+VIEWER_WIDTH = 50
+WHOLE_IMAGE_BLOCK = 8
+
+
+def camera_frame(shape=(400, 400)):
+    """
+    Make an image several times bigger than the viewer the tests use.
+    """
+    rng = np.random.default_rng(seed=42)
+    return rng.uniform(1100, 1300, size=shape).astype(np.float32)
+
+
+def averaged(arr, block):
+    """
+    Average an image over squares of block x block pixels, one square at
+    a time, leaving out what is left over at the top and right edges.
+    """
+    n_y, n_x = (size // block for size in arr.shape)
+    return np.array(
+        [
+            [
+                arr[
+                    row * block : (row + 1) * block,
+                    column * block : (column + 1) * block,
+                ].mean(dtype=np.float64)
+                for column in range(n_x)
+            ]
+            for row in range(n_y)
+        ]
+    )
+
+
+def pixels_covered(mark):
+    """
+    Work out which pixels of the image a mark's picture is drawn over.
+
+    Returns
+    -------
+    x_start, x_stop, y_start, y_stop, block : int
+        The picture is drawn over ``image[y_start:y_stop, x_start:x_stop]``
+        and each of its pixels over ``block`` x ``block`` of those.
+    """
+    n_y, n_x = mark.image.shape
+    # A pixel is drawn from half a pixel below its index to half above.
+    x_start, x_stop = (round(float(edge) + 0.5) for edge in mark.x)
+    y_start, y_stop = (round(float(edge) + 0.5) for edge in mark.y)
+    block = (x_stop - x_start) // n_x
+    assert (x_stop - x_start) == n_x * block
+    assert (y_stop - y_start) == n_y * block
+    return x_start, x_stop, y_start, y_stop, block
+
+
+def watch_image_sends(mark):
+    """
+    Keep a record of the pictures a mark sends to the front end.
+
+    Returns
+    -------
+    list
+        A list that gains an entry each time the mark is given a picture,
+        which is when it sends one.
+    """
+    sends = []
+    mark.observe(sends.append, names="image")
+    return sends
+
+
+def zoomed_viewer(arr=None, center=(117, 203), fov=40, **kwargs):
+    """
+    Make a small viewer showing a big image, zoomed in.
+
+    With the default field of view a screen pixel covers less than one
+    image pixel, so the part on view is wanted as it is.
+    """
+    if arr is None:
+        arr = camera_frame()
+    image = ImageWidget(display_width=VIEWER_WIDTH, **kwargs)
+    image.load_image(arr)
+    image.set_viewport(center=center, fov=fov)
+    return image, arr
+
+
+@pytest.mark.parametrize("dtype", [np.uint16, np.float32, np.float64])
+def test_block_mean_averages_squares_of_pixels(dtype):
+    """
+    Each pixel of the smaller image is the mean of a square of pixels of
+    the image, including in an image with more rows than are averaged at
+    a time.
+    """
+    import astrowidgets.bqplot as bq
+
+    arr = camera_frame((1200, 36)).astype(dtype)
+
+    small = bq.block_mean(arr, 4)
+
+    assert small.dtype == np.float32
+    assert small.shape == (300, 9)
+    np.testing.assert_allclose(small, averaged(arr, 4), rtol=1e-6)
+
+
+def test_block_mean_leaves_out_part_blocks():
+    """
+    Pixels at the top and right that do not fill a block are left out:
+    averaged in, they would be drawn as a full block, past the edge of
+    the image.
+    """
+    import astrowidgets.bqplot as bq
+
+    arr = camera_frame((43, 37))
+
+    small = bq.block_mean(arr, 8)
+
+    assert small.shape == (5, 4)
+    np.testing.assert_allclose(small, averaged(arr, 8), rtol=1e-6)
+
+
+def test_block_mean_leaves_out_nans():
+    """
+    A missing pixel does not blank the whole block it is in: the block is
+    the mean of the pixels that are there, and is missing only if all of
+    them are.
+    """
+    import astrowidgets.bqplot as bq
+
+    arr = np.ones((8, 8), dtype=np.float32)
+    arr[0, 0] = np.nan
+    arr[0, 1] = 5
+    arr[4:, 4:] = np.nan
+
+    small = bq.block_mean(arr, 4)
+
+    assert small[0, 0] == pytest.approx((14 + 5) / 15)
+    assert small[0, 1] == 1
+    assert small[1, 0] == 1
+    assert np.isnan(small[1, 1])
+
+
+def test_big_image_is_sent_at_screen_resolution():
+    """
+    A camera frame is 67 MB and takes many seconds to reach a browser
+    over a network, where the viewer has room to draw a few hundred
+    pixels across. Only that many are sent: the mean of each block of
+    pixels that lands on one screen pixel.
+    """
+    arr = camera_frame()
+    image = ImageWidget(display_width=VIEWER_WIDTH)
+
+    image.load_image(arr)
+
+    whole = image._astro_im._image
+    assert whole.image.dtype == np.float32
+    assert whole.image.shape == (VIEWER_WIDTH, VIEWER_WIDTH)
+    np.testing.assert_allclose(
+        whole.image, averaged(arr, WHOLE_IMAGE_BLOCK), rtol=1e-6
+    )
+    # It is drawn over the whole image, so pixel coordinates, and with
+    # them markers and the cursor, are as they were.
+    np.testing.assert_allclose(whole.x, [-0.5, 399.5])
+    np.testing.assert_allclose(whole.y, [-0.5, 399.5])
+    scales = image._astro_im._scales
+    assert (scales["x"].min, scales["x"].max) == (-0.5, 399.5)
+    assert (scales["y"].min, scales["y"].max) == (-0.5, 399.5)
+    # The cuts are those of the image, not of the averages.
+    color_scale = whole.scales["image"]
+    np.testing.assert_allclose(
+        (color_scale.min, color_scale.max), image.get_cuts().get_limits(arr)
+    )
+    # Nothing sharper is needed while the whole image is on view.
+    assert not image._astro_im._detail.visible
+    # The viewer still has every pixel.
+    assert image.get_image() is arr
+
+
+def test_pixel_density_sets_how_many_pixels_are_sent():
+    """
+    A high-density screen draws two device pixels to each pixel the viewer
+    is sized in. Python cannot ask, so it is an argument.
+    """
+    arr = camera_frame()
+    image = ImageWidget(display_width=VIEWER_WIDTH, pixel_density=2)
+
+    image.load_image(arr)
+
+    whole = image._astro_im._image
+    assert whole.image.shape == (2 * VIEWER_WIDTH, 2 * VIEWER_WIDTH)
+    np.testing.assert_allclose(whole.image, averaged(arr, 4), rtol=1e-6)
+
+
+def test_image_that_is_not_whole_blocks_is_not_drawn_past_its_edge():
+    arr = camera_frame((403, 405))
+    image = ImageWidget(display_width=VIEWER_WIDTH)
+
+    image.load_image(arr)
+
+    whole = image._astro_im._image
+    assert pixels_covered(whole) == (0, 400, 0, 400, WHOLE_IMAGE_BLOCK)
+    np.testing.assert_allclose(
+        whole.image, averaged(arr, WHOLE_IMAGE_BLOCK), rtol=1e-6
+    )
+    # The view still fits the image itself.
+    assert image.get_viewport(sky_or_pixel="pixel")["fov"] == 405
+
+
+def test_averaged_image_lines_up_with_the_pixels():
+    """
+    A star must be drawn where its marker is: the one bright pixel of an
+    image is in the block that is drawn over its coordinates.
+    """
+    arr = np.zeros((400, 400), dtype=np.float32)
+    arr[203, 117] = 6400
+    image = ImageWidget(display_width=VIEWER_WIDTH)
+
+    image.load_image(arr)
+
+    whole = image._astro_im._image
+    row, column = np.argwhere(whole.image > 0)[0]
+    assert whole.image[row, column] == 100
+    x_start, _, y_start, _, block = pixels_covered(whole)
+    assert x_start + column * block <= 117 < x_start + (column + 1) * block
+    assert y_start + row * block <= 203 < y_start + (row + 1) * block
+
+
+def test_zooming_in_sends_the_part_on_view_as_it_is():
+    """
+    Zoomed in until a screen pixel covers no more than an image pixel,
+    the part of the image on view is sent pixel for pixel, and drawn over
+    the coarse picture of the whole image, which stays as it is.
+    """
+    arr = camera_frame()
+    arr[203, 117] = 5000
+    image = ImageWidget(display_width=VIEWER_WIDTH)
+    image.load_image(arr)
+    whole = image._astro_im._image
+    whole_before = whole.image
+
+    image.set_viewport(center=(117, 203), fov=40)
+
+    detail = image._astro_im._detail
+    assert detail.visible
+    assert detail.image.dtype == np.float32
+    x_start, x_stop, y_start, y_stop, block = pixels_covered(detail)
+    assert block == 1
+    np.testing.assert_array_equal(
+        detail.image, arr[y_start:y_stop, x_start:x_stop]
+    )
+    # All of the view, and no more than the pixels at its edges.
+    assert (x_start, x_stop) == (97, 138)
+    assert (y_start, y_stop) == (183, 224)
+    # The bright pixel is drawn centered on its own coordinates.
+    assert detail.image[203 - y_start, 117 - x_start] == 5000
+    # The picture of the whole image is not sent again, and is drawn
+    # underneath, with the markers on top of both.
+    assert whole.image is whole_before
+    image.load_catalog(Table({"x": [117.0], "y": [203.0]}))
+    marks = image._astro_im._figure.marks
+    assert marks[0] is whole
+    assert marks[1] is detail
+    assert isinstance(marks[2], bqplot.Scatter)
+
+
+def test_part_way_in_sends_the_part_on_view_in_smaller_blocks():
+    """
+    At a zoom where a screen pixel still covers several image pixels the
+    part on view is averaged over blocks of that many, lined up with the
+    pixels as the whole image is.
+    """
+    arr = camera_frame()
+    image = ImageWidget(display_width=VIEWER_WIDTH)
+    image.load_image(arr)
+
+    # 200 image pixels across 50 screen pixels: blocks of 4.
+    image.set_viewport(center=(151, 203), fov=200)
+
+    detail = image._astro_im._detail
+    assert detail.visible
+    x_start, x_stop, y_start, y_stop, block = pixels_covered(detail)
+    assert block == 4
+    assert x_start <= 51 and x_stop >= 251
+    assert y_start <= 103 and y_stop >= 303
+    assert (x_start % 4, x_stop % 4, y_start % 4, y_stop % 4) == (0, 0, 0, 0)
+    np.testing.assert_allclose(
+        detail.image,
+        averaged(arr[y_start:y_stop, x_start:x_stop], 4),
+        rtol=1e-6,
+    )
+
+
+def test_zooming_back_out_takes_the_sharp_part_away():
+    image, _ = zoomed_viewer()
+    assert image._astro_im._detail.visible
+
+    image.set_viewport(center=(199.5, 199.5), fov=400)
+
+    assert not image._astro_im._detail.visible
+
+
+def test_view_over_the_edge_sends_only_what_is_image():
+    image, arr = zoomed_viewer(center=(5, 395), fov=40)
+
+    detail = image._astro_im._detail
+    assert detail.visible
+    x_start, x_stop, y_start, y_stop, block = pixels_covered(detail)
+    assert (x_start, x_stop, y_start, y_stop, block) == (0, 26, 375, 400, 1)
+    np.testing.assert_array_equal(detail.image, arr[375:400, 0:26])
+
+
+def test_view_off_the_image_sends_nothing():
+    image, _ = zoomed_viewer(center=(-200, -200), fov=40)
+
+    assert not image._astro_im._detail.visible
+
+
+def test_same_view_is_not_sent_twice():
+    image, _ = zoomed_viewer()
+    detail = image._astro_im._detail
+    sent_before = detail.image
+    sends = watch_image_sends(detail)
+
+    image.set_viewport(center=(117, 203), fov=40)
+
+    assert sends == []
+    assert detail.image is sent_before
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda image: image.set_cuts((1150, 1250)),
+        lambda image: image.set_stretch(apviz.SqrtStretch()),
+        lambda image: image.set_colormap("viridis"),
+    ],
+    ids=["cuts", "stretch", "colormap"],
+)
+def test_changing_the_display_resends_neither_picture(change):
+    """
+    The cuts and a gentle stretch are still applied by the front end, to
+    the coarse picture and the sharp part alike.
+    """
+    image, _ = zoomed_viewer()
+    whole = image._astro_im._image
+    detail = image._astro_im._detail
+    assert whole.scales["image"] is detail.scales["image"]
+    whole_before = whole.image
+    detail_before = detail.image
+    sends = watch_image_sends(whole)
+    detail.observe(sends.append, names="image")
+
+    change(image)
+
+    assert sends == []
+    assert whole.image is whole_before
+    assert detail.image is detail_before
+
+
+def test_steep_stretch_is_applied_to_both_pictures():
+    """
+    A stretch too steep to build into the colors is applied to the pixels
+    that are sent: the averages for the whole image and the part on view.
+    """
+    image, arr = zoomed_viewer()
+    stretch = apviz.LogStretch()
+    whole = image._astro_im._image
+    detail = image._astro_im._detail
+
+    image.set_stretch(stretch)
+
+    low, high = image.get_cuts().get_limits(arr)
+    assert whole.image.dtype == np.uint8
+    np.testing.assert_array_equal(
+        whole.image,
+        scale_to_levels(
+            averaged(arr, WHOLE_IMAGE_BLOCK).astype(np.float32),
+            low,
+            high,
+            stretch,
+        ),
+    )
+    assert detail.visible
+    assert detail.image.dtype == np.uint8
+    np.testing.assert_array_equal(
+        detail.image,
+        scale_to_levels(arr[183:224, 97:138], low, high, stretch),
+    )
+    color_scale = whole.scales["image"]
+    assert (color_scale.min, color_scale.max) == (0, 1)
+
+    # A new view is scaled the same way...
+    image.set_viewport(center=(217, 103), fov=40)
+
+    assert detail.image.dtype == np.uint8
+    np.testing.assert_array_equal(
+        detail.image,
+        scale_to_levels(arr[83:124, 197:238], low, high, stretch),
+    )
+
+    # ...and going back to a gentle stretch sends the pixels as they are.
+    image.set_stretch(apviz.LinearStretch())
+
+    assert whole.image.dtype == np.float32
+    np.testing.assert_array_equal(detail.image, arr[83:124, 197:238])
+    np.testing.assert_allclose((color_scale.min, color_scale.max), (low, high))
+
+
+def test_new_image_replaces_the_sharp_part():
+    """
+    The sharp part of one image must not be left drawn over the next.
+    """
+    image, arr = zoomed_viewer()
+    other = arr[::-1].copy()
+
+    # A new image comes with a view of the whole of it.
+    image.load_image(other)
+
+    detail = image._astro_im._detail
+    assert not detail.visible
+
+    image.set_viewport(center=(117, 203), fov=40)
+
+    assert detail.visible
+    np.testing.assert_array_equal(detail.image, other[183:224, 97:138])
+
+
+def test_small_image_is_sent_whole_with_no_sharp_part():
+    arr = camera_frame((40, 30))
+    image = ImageWidget(display_width=VIEWER_WIDTH)
+
+    image.load_image(arr)
+    image.set_viewport(center=(15, 20), fov=10)
+
+    assert image._astro_im._image.image is arr
+    assert not image._astro_im._detail.visible
+
+
+def test_missing_pixels_stay_undrawn_when_zoomed_in():
+    """
+    The front end leaves NaN pixels undrawn. The coarse picture underneath
+    averages around them, so it would show through one in the sharp part
+    as if the pixel had a value; it is hidden while the sharp part has
+    any.
+    """
+    arr = camera_frame()
+    arr[203, 117] = np.nan
+    image = ImageWidget(display_width=VIEWER_WIDTH)
+    image.load_image(arr)
+    whole = image._astro_im._image
+    detail = image._astro_im._detail
+    assert whole.visible
+    assert not np.isnan(whole.image).any()
+
+    image.set_viewport(center=(117, 203), fov=40)
+
+    assert np.isnan(detail.image[203 - 183, 117 - 97])
+    assert not whole.visible
+
+    # A view with every pixel present has the coarse picture under it.
+    image.set_viewport(center=(300, 100), fov=40)
+
+    assert not np.isnan(detail.image).any()
+    assert whole.visible
+
+    image.set_viewport(center=(117, 203), fov=40)
+    assert not whole.visible
+    image.set_viewport(center=(199.5, 199.5), fov=400)
+    assert whole.visible
+
+
+def pan_in_browser(image, dx):
+    """
+    Shift the view as a pan in the browser does, which changes the scales
+    of the figure directly.
+    """
+    scale = image._astro_im._scales["x"]
+    # Minimum first, so that the center is right when the observer of the
+    # maximum is told.
+    scale.min += dx
+    scale.max += dx
+
+
+def test_pan_in_browser_sharpens_once_after_it_stops():
+    """
+    A pan or a zoom in the browser arrives as a stream of changes. The
+    part on view is sent once, a moment after the last of them, not for
+    each: until then the browser stretches what it has.
+    """
+    import asyncio
+
+    import astrowidgets.bqplot as bq
+
+    image, arr = zoomed_viewer()
+    detail = image._astro_im._detail
+    sent_before = detail.image
+    sends = watch_image_sends(detail)
+
+    async def pan_then_wait():
+        for _ in range(5):
+            pan_in_browser(image, 20)
+            await asyncio.sleep(0)
+        assert sends == []
+        assert detail.image is sent_before
+        await asyncio.sleep(2 * bq.SHARPEN_DELAY)
+
+    asyncio.run(pan_then_wait())
+
+    assert len(sends) == 1
+    # The view is where the pans left it, 100 pixels along.
+    assert pixels_covered(detail) == (197, 238, 183, 224, 1)
+    np.testing.assert_array_equal(detail.image, arr[183:224, 197:238])
+
+
+def test_pan_with_no_event_loop_sharpens_at_once():
+    """
+    Waiting for a pan to stop needs the event loop a Jupyter kernel runs.
+    Without one, the part on view is sent straight away.
+    """
+    image, arr = zoomed_viewer()
+    detail = image._astro_im._detail
+
+    pan_in_browser(image, 100)
+
+    np.testing.assert_array_equal(detail.image, arr[183:224, 197:238])
