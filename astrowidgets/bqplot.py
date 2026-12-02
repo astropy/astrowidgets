@@ -813,10 +813,6 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
         # that it need not be sent again.
         self._front_end_has_pixels = False
 
-        # True while the front end applies the cuts and the stretch: see
-        # ``_update_display``.
-        self._front_end_scales = True
-
         # The cuts and stretch applied to the pixels before they are sent,
         # as (low, high, stretch), or None while the front end applies them.
         self._scaling = None
@@ -947,26 +943,6 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
         ):
             scale.observe(update_viewport, names="max")
 
-    def _color_limits(self, image_label):
-        """
-        Work out the pixel values the cuts stored for a label stand for.
-
-        Parameters
-        ----------
-        image_label : str
-            Resolved label of a displayed image.
-
-        Returns
-        -------
-        low, high : float
-            The pixel values to draw in the first and in the last color,
-            as the cuts give them: they may be equal, reversed or not
-            numbers at all. See `_cuts_fit_in_float32`.
-        """
-        cuts = self.get_cuts(image_label=image_label)
-        low, high = cuts.get_limits(np.asarray(self._data))
-        return float(low), float(high)
-
     def _colors(self, image_label):
         """
         Make the colors to draw a label's image in.
@@ -985,7 +961,7 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
             colors are evenly spaced.
         """
         stretch = None
-        if self._front_end_scales:
+        if self._scaling is None:
             stretch = self.get_stretch(image_label=image_label)
         return bqcolors(
             self.get_colormap(image_label=image_label), stretch=stretch
@@ -1029,8 +1005,13 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
             return
 
         stretch = self.get_stretch(image_label=image_label)
-        low, high = self._color_limits(image_label)
-        self._front_end_scales = _stretch_fits_in_colors(
+        # The pixel values to draw in the first and in the last color, as
+        # the cuts give them: they may be equal, reversed or not numbers.
+        cuts = self.get_cuts(image_label=image_label)
+        low, high = (
+            float(limit) for limit in cuts.get_limits(np.asarray(self._data))
+        )
+        front_end_scales = _stretch_fits_in_colors(
             stretch
         ) and _cuts_fit_in_float32(low, high)
         placement = {
@@ -1040,7 +1021,7 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
         }
 
         with self._astro_im._hold_all_sync():
-            if self._front_end_scales:
+            if front_end_scales:
                 self._scaling = None
                 if not self._front_end_has_pixels:
                     # float32 is the one type the front end draws by
