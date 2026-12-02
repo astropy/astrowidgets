@@ -1,3 +1,5 @@
+import asyncio
+import math
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -78,17 +80,26 @@ class _AstroImage(ipw.VBox):
             layout=layout,
         )
 
-        # Never compressed, whatever bqplot-image-gl's environment variable
-        # says: compressing squeezes each array into 8 bits over its own
-        # range, which is wrong for pixels that the color scale's limits
-        # are still to be applied to.
+        # The picture of the whole image. Never compressed, whatever
+        # bqplot-image-gl's environment variable says: compressing squeezes
+        # each array into 8 bits over its own range, which is wrong for
+        # pixels that the color scale's limits are still to be applied to.
         self._image = ImageGL(
             image=np.zeros(shape=[1, 1]),
             scales=scales_image,
             compression="none",
         )
+        # A sharper picture of part of the image, drawn over the first when
+        # that one is coarser than the screen: see `set_detail`. It shares
+        # the color scale, so the cuts and colors of the two always match.
+        self._detail = ImageGL(
+            image=np.zeros(shape=[1, 1], dtype=np.float32),
+            scales=scales_image,
+            compression="none",
+            visible=False,
+        )
 
-        self._figure.marks = (self._image,)
+        self._figure.marks = (self._image, self._detail)
 
         panzoom = PanZoom(
             scales={"x": [scales_image["x"]], "y": [scales_image["y"]]}
@@ -171,7 +182,7 @@ class _AstroImage(ipw.VBox):
         These are separate widgets, so each still syncs its own message and
         the front end redraws on each. On exit the contexts release -- and
         each widget flushes -- in reverse of the order entered here, so the
-        entry order is chosen to make the image mark flush first, then the
+        entry order is chosen to make the image marks flush first, then the
         color scale, then the scales. That way the front end never draws
         the old image against the new scales (a "refit" flash) nor recolors
         the old image before the new data arrives.
@@ -181,11 +192,30 @@ class _AstroImage(ipw.VBox):
             self._scales["x"].hold_sync(),
             self._image.scales["image"].hold_sync(),
             self._image.hold_sync(),
+            self._detail.hold_sync(),
         ):
             yield
 
-    def set_data(self, image_data, reset_view=True):
-        self._image_shape = image_data.shape
+    def set_data(self, image_data, reset_view=True, image_shape=None, block=1):
+        """
+        Set the picture of the whole image.
+
+        Parameters
+        ----------
+        image_data : `numpy.ndarray`
+            The picture: the image itself, or a smaller version of it.
+        reset_view : bool, optional
+            If True, set the view to fit the image.
+        image_shape : tuple of int, optional
+            The shape of the image, if ``image_data`` is a smaller version
+            of it.
+        block : int, optional
+            The number of image pixels, in each direction, that one pixel
+            of ``image_data`` is drawn over.
+        """
+        if image_shape is None:
+            image_shape = image_data.shape
+        self._image_shape = tuple(image_shape)
 
         with self._hold_all_sync():
             if reset_view:
@@ -196,8 +226,49 @@ class _AstroImage(ipw.VBox):
             # The offset follows the convention that the index corresponds
             # to the center of the pixel.
             self._image.image = image_data
-            self._image.x = [-0.5, self._image_shape[1] - 0.5]
-            self._image.y = [-0.5, self._image_shape[0] - 0.5]
+            self._image.x = [-0.5, image_data.shape[1] * block - 0.5]
+            self._image.y = [-0.5, image_data.shape[0] * block - 0.5]
+
+    def set_detail(self, image_data, x_start, y_start, block=1, alone=False):
+        """
+        Draw a sharper picture of part of the image over the whole one.
+
+        Parameters
+        ----------
+        image_data : `numpy.ndarray`
+            The picture.
+        x_start, y_start : int
+            Index of the image pixel at the bottom left of the picture.
+        block : int, optional
+            The number of image pixels, in each direction, that one pixel
+            of ``image_data`` is drawn over.
+        alone : bool, optional
+            If True, hide the picture of the whole image, so that it does
+            not show through where this one has pixels that are not drawn.
+        """
+        with self._image.hold_sync(), self._detail.hold_sync():
+            self._detail.image = image_data
+            self._detail.x = [
+                x_start - 0.5,
+                x_start + image_data.shape[1] * block - 0.5,
+            ]
+            self._detail.y = [
+                y_start - 0.5,
+                y_start + image_data.shape[0] * block - 0.5,
+            ]
+            self._detail.visible = True
+            self._image.visible = not alone
+
+    def remove_detail(self):
+        """
+        Leave only the picture of the whole image on the screen.
+        """
+        with self._image.hold_sync(), self._detail.hold_sync():
+            if self._detail.visible:
+                self._detail.visible = False
+                # Let the front end drop the picture it holds.
+                self._detail.image = np.zeros(shape=[1, 1], dtype=np.float32)
+            self._image.visible = True
 
     @property
     def scale_widths(self):
@@ -382,7 +453,7 @@ class _AstroImage(ipw.VBox):
         self._update_marks()
 
     def _update_marks(self):
-        marks = [self._image] + [mark for mark in self._scatter_marks.values()]
+        marks = [self._image, self._detail, *self._scatter_marks.values()]
         self._figure.marks = marks
 
 
@@ -494,6 +565,148 @@ def _cuts_fit_in_float32(low, high):
     return bool(high - low > _LEVELS * np.spacing(np.float32(biggest)))
 
 
+# How long, in seconds, the view has to stay as it is after a pan or zoom
+# in the browser before the part of the image on view is sent sharp. A pan
+# or zoom arrives as a stream of changes, and the browser stretches the
+# picture it has until this long after the last of them.
+SHARPEN_DELAY = 0.3
+
+
+# How many rows of an image are averaged at a time, to keep what
+# averaging needs in memory to a few megabytes.
+_ROWS_PER_BAND = 256
+
+
+def block_mean(data, block):
+    """
+    Average an image over squares of ``block`` x ``block`` pixels.
+
+    Parameters
+    ----------
+    data : array-like
+        The image, two dimensional.
+    block : int
+        The size of the squares.
+
+    Returns
+    -------
+    `numpy.ndarray`
+        The means, as float64, of the squares that start at the first
+        pixel of the image. Pixels at the top and right that do not fill a
+        square are left out: drawn as a full square they would reach past
+        the edge of the image. NaN pixels are left out of the mean of
+        their square, which is NaN only if all of it is.
+    """
+    data = np.asarray(data)
+    n_y, n_x = (size // block for size in data.shape)
+    means = np.empty((n_y, n_x), dtype=np.float64)
+    rows_per_band = max(_ROWS_PER_BAND // block, 1)
+    for start in range(0, n_y, rows_per_band):
+        stop = min(start + rows_per_band, n_y)
+        squares = data[start * block : stop * block, : n_x * block].reshape(
+            stop - start, block, n_x, block
+        )
+        band = squares.mean(axis=(1, 3), dtype=np.float64)
+        if np.isnan(band).any():
+            present = ~np.isnan(squares)
+            total = np.where(present, squares, 0).sum(
+                axis=(1, 3), dtype=np.float64
+            )
+            # Nothing divided by nothing is the NaN wanted for a square
+            # with no pixels present.
+            with np.errstate(invalid="ignore"):
+                band = total / present.sum(axis=(1, 3))
+        means[start:stop] = band
+    return means
+
+
+def _whole_blocks(image_pixels_per_sample):
+    # The number of image pixels to average into each pixel sent, rounded
+    # down so that the picture is never coarser than asked for. A hair is
+    # added first so that a view of, say, exactly 8 image pixels to each
+    # does not come out as 7 from rounding in the arithmetic of the view.
+    return max(1, math.floor(image_pixels_per_sample + 1e-6))
+
+
+def whole_image_block(image_shape, viewer_size, pixel_density=1):
+    """
+    Work out how far a picture of a whole image can be averaged down.
+
+    Parameters
+    ----------
+    image_shape : tuple of int
+        The shape of the image, rows then columns.
+    viewer_size : tuple of float
+        The width and height of the viewer, in screen pixels.
+    pixel_density : float, optional
+        The number of pixels to send, in each direction, for each screen
+        pixel.
+
+    Returns
+    -------
+    int
+        The size of the squares of pixels that can be averaged into one
+        -- see `block_mean` -- and still leave ``pixel_density`` pixels to
+        each screen pixel when the whole image is fitted in the viewer.
+        It is 1 if the image has to be sent as it is.
+    """
+    n_y, n_x = image_shape
+    width, height = viewer_size
+    block = _whole_blocks(max(n_x / width, n_y / height) / pixel_density)
+    # An image far longer than it is wide still gets a pixel across.
+    return max(1, min(block, n_y, n_x))
+
+
+def part_on_view(image_shape, x_range, y_range, viewer_size, pixel_density=1):
+    """
+    Work out which part of an image a view shows, and how sharp it can be.
+
+    Parameters
+    ----------
+    image_shape : tuple of int
+        The shape of the image, rows then columns.
+    x_range, y_range : tuple of float
+        The ends of the view in each direction, in pixel coordinates,
+        where a pixel is drawn from half a pixel below its index to half
+        a pixel above.
+    viewer_size : tuple of float
+        The width and height of the viewer, in screen pixels.
+    pixel_density : float, optional
+        The number of pixels to send, in each direction, for each screen
+        pixel.
+
+    Returns
+    -------
+    x_start, x_stop, y_start, y_stop, block : int
+        The view shows ``image[y_start:y_stop, x_start:x_stop]``, which
+        can be averaged over squares of ``block`` pixels -- see
+        `block_mean` -- and still leave ``pixel_density`` pixels to each
+        screen pixel. The part is widened to whole squares counted from
+        the first pixel of the image, so that the squares of one view line
+        up with those of the next, but never past the last whole square.
+        `None` if the view shows none of the image.
+    """
+    width, height = viewer_size
+    image_pixels_per_screen_pixel = min(
+        (x_range[1] - x_range[0]) / width, (y_range[1] - y_range[0]) / height
+    )
+    if not image_pixels_per_screen_pixel > 0:
+        return None
+    block = _whole_blocks(image_pixels_per_screen_pixel / pixel_density)
+
+    part = []
+    n_y, n_x = image_shape
+    for (low, high), size in ((x_range, n_x), (y_range, n_y)):
+        start = max(math.floor(low + 0.5), 0)
+        stop = min(math.ceil(high + 0.5), size)
+        start = start // block * block
+        stop = min(-(-stop // block) * block, size // block * block)
+        if stop <= start:
+            return None
+        part += [start, stop]
+    return (*part, block)
+
+
 def bqcolors(colormap, reverse=False, stretch=None):
     """
     Make the list of colors bqplot draws an image in.
@@ -538,7 +751,32 @@ def bqcolors(colormap, reverse=False, stretch=None):
 # The inheritance order below matters -- VBox needs to come first
 @docs_from_image_viewer_logic_if_missing
 class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
-    def __init__(self, *args, display_width=500, display_aspect_ratio=1):
+    def __init__(
+        self,
+        *args,
+        display_width=500,
+        display_aspect_ratio=1,
+        pixel_density=1,
+    ):
+        """
+        Parameters
+        ----------
+        display_width : int, optional
+            Width of the viewer, in screen pixels.
+        display_aspect_ratio : float, optional
+            Height of the viewer divided by its width.
+        pixel_density : float, optional
+            The number of pixels sent to the browser, in each direction,
+            for each screen pixel of the viewer. An image with more pixels
+            than the viewer can show is averaged down to this before it is
+            sent, and the part on view is sent sharper once the view is
+            zoomed in. Use 2 for a picture as sharp as a high-density
+            ("retina") screen can show, at four times the data.
+        """
+        if not pixel_density > 0:
+            raise ValueError(
+                f"pixel_density must be greater than zero, not {pixel_density}"
+            )
         super().__init__(*args)
         # ImageViewerLogic is a dataclass; we do not run its __init__, so run
         # the post-init hook it would otherwise provide to set up its state.
@@ -563,18 +801,39 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
         self._data = None
         self._wcs = None
 
-        # True while the front end holds the pixels of the displayed image
-        # as they are, so that they need not be sent again.
+        self._pixel_density = pixel_density
+
+        # The picture of the whole image that the front end is sent: the
+        # image itself if the viewer can show every pixel of it, otherwise
+        # its mean over squares of this many pixels.
+        self._whole = None
+        self._whole_block = 1
+
+        # True while the front end holds that picture as pixel values, so
+        # that it need not be sent again.
         self._front_end_has_pixels = False
 
-        # True while the front end applies the cuts and the stretch: see
-        # ``_update_display``.
-        self._front_end_scales = True
+        # The cuts and stretch applied to the pixels before they are sent,
+        # as (low, high, stretch), or None while the front end applies them.
+        self._scaling = None
+
+        # The part of the image the front end holds a sharper picture of,
+        # as `part_on_view` gives it, or None; the pixel values of that
+        # picture; and whether it was sent with the cuts and stretch
+        # applied.
+        self._detail_part = None
+        self._detail_pixels = None
+        self._detail_is_scaled = False
+
+        # The timer running until the view has stopped changing.
+        self._sharpen_timer = None
 
         # Inside _batch_update the _apply_* hooks only note, here, that the
-        # display needs bringing up to date; it is done once at the end.
+        # display or the sharp part needs bringing up to date; it is done
+        # once at the end.
         self._batching = False
         self._display_is_stale = False
+        self._view_is_stale = False
 
         # Use this to manage whether or not to send changes in zoom level
         # to the viewer.
@@ -684,26 +943,6 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
         ):
             scale.observe(update_viewport, names="max")
 
-    def _color_limits(self, image_label):
-        """
-        Work out the pixel values the cuts stored for a label stand for.
-
-        Parameters
-        ----------
-        image_label : str
-            Resolved label of a displayed image.
-
-        Returns
-        -------
-        low, high : float
-            The pixel values to draw in the first and in the last color,
-            as the cuts give them: they may be equal, reversed or not
-            numbers at all. See `_cuts_fit_in_float32`.
-        """
-        cuts = self.get_cuts(image_label=image_label)
-        low, high = cuts.get_limits(np.asarray(self._data))
-        return float(low), float(high)
-
     def _colors(self, image_label):
         """
         Make the colors to draw a label's image in.
@@ -722,7 +961,7 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
             colors are evenly spaced.
         """
         stretch = None
-        if self._front_end_scales:
+        if self._scaling is None:
             stretch = self.get_stretch(image_label=image_label)
         return bqcolors(
             self.get_colormap(image_label=image_label), stretch=stretch
@@ -749,6 +988,11 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
         front end may hold pixels from before the edit while the limits,
         and any pixels sent since, come from the data as it is now.
 
+        The pixels sent are not all of a big image, but two pictures no
+        bigger than the viewer can show: one of the whole image and, when
+        that is coarser than the screen, one of the part on view -- see
+        ``_update_detail``.
+
         Parameters
         ----------
         image_label : str
@@ -761,13 +1005,24 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
             return
 
         stretch = self.get_stretch(image_label=image_label)
-        low, high = self._color_limits(image_label)
-        self._front_end_scales = _stretch_fits_in_colors(
+        # The pixel values to draw in the first and in the last color, as
+        # the cuts give them: they may be equal, reversed or not numbers.
+        cuts = self.get_cuts(image_label=image_label)
+        low, high = (
+            float(limit) for limit in cuts.get_limits(np.asarray(self._data))
+        )
+        front_end_scales = _stretch_fits_in_colors(
             stretch
         ) and _cuts_fit_in_float32(low, high)
+        placement = {
+            "reset_view": False,
+            "image_shape": np.shape(self._data),
+            "block": self._whole_block,
+        }
 
         with self._astro_im._hold_all_sync():
-            if self._front_end_scales:
+            if front_end_scales:
+                self._scaling = None
                 if not self._front_end_has_pixels:
                     # float32 is the one type the front end draws by
                     # value: it reads uint8 as a fraction of 255, converts
@@ -777,21 +1032,108 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
                     # no change when that array is edited and loaded
                     # again, and send nothing.
                     self._astro_im.set_data(
-                        np.array(self._data, dtype=np.float32),
-                        reset_view=False,
+                        np.array(self._whole, dtype=np.float32), **placement
                     )
                     self._front_end_has_pixels = True
                 self._astro_im.set_color_limits(low, high)
+                # The sharp part is sent again only if the front end
+                # holds it with the cuts and stretch applied.
+                self._update_detail(resend=self._detail_is_scaled)
             else:
+                self._scaling = (low, high, stretch)
                 self._front_end_has_pixels = False
                 self._astro_im.set_data(
-                    _scale_to_levels(self._data, low, high, stretch),
-                    reset_view=False,
+                    _scale_to_levels(self._whole, low, high, stretch),
+                    **placement,
                 )
                 # Both forms _scale_to_levels sends run from 0 to 1 as the
                 # front end reads them.
                 self._astro_im.set_color_limits(0, 1)
+                self._update_detail(resend=True)
             self._astro_im.set_color(self._colors(image_label))
+
+    def _update_detail(self, resend=False):
+        """
+        Send the part of the image on view, if the screen can show it
+        sharper than the picture of the whole image is.
+
+        That picture is averaged down to what the viewer can show of the
+        whole image, so it is coarse once the view is zoomed in. The part
+        on view is then sent as well, as sharp as the screen can show at
+        that zoom, and drawn over it. The coarse picture stays underneath,
+        for the browser to show while the view is being moved.
+
+        Parameters
+        ----------
+        resend : bool, optional
+            If True, send the part on view even if the front end already
+            holds it, because the cuts or stretch applied to it changed.
+        """
+        if self._data is None:
+            return
+
+        astro_im = self._astro_im
+        scales = astro_im._scales
+        part = part_on_view(
+            np.shape(self._data),
+            (scales["x"].min, scales["x"].max),
+            (scales["y"].min, scales["y"].max),
+            astro_im.viewer_size,
+            self._pixel_density,
+        )
+        if part is None or part[-1] >= self._whole_block:
+            # None of the image is on view, or the picture of the whole
+            # image is already as sharp as the screen.
+            astro_im.remove_detail()
+            self._detail_part = None
+            self._detail_pixels = None
+            return
+
+        x_start, x_stop, y_start, y_stop, block = part
+        if part != self._detail_part:
+            cutout = np.asarray(self._data)[y_start:y_stop, x_start:x_stop]
+            if block > 1:
+                self._detail_pixels = block_mean(cutout, block)
+            else:
+                self._detail_pixels = cutout
+        elif not resend:
+            return
+
+        pixels = self._detail_pixels
+        # The front end leaves a NaN pixel undrawn. The picture of the
+        # whole image averages around NaNs, so it would show through one
+        # as if the pixel had a value; it is hidden while there are any.
+        has_nans = bool(np.isnan(pixels).any())
+        if self._scaling is None:
+            pixels = np.array(pixels, dtype=np.float32)
+        else:
+            pixels = _scale_to_levels(pixels, *self._scaling)
+        astro_im.set_detail(pixels, x_start, y_start, block, alone=has_nans)
+        self._detail_part = part
+        self._detail_is_scaled = self._scaling is not None
+
+    def _sharpen_when_view_settles(self):
+        """
+        Send the part of the image on view once a pan or zoom in the
+        browser has stopped.
+
+        Waiting takes the event loop that a Jupyter kernel runs, so
+        nothing is sent while the kernel is busy. With no event loop the
+        part on view is sent straight away.
+        """
+        if self._whole_block == 1:
+            # The front end has every pixel.
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._update_detail()
+            return
+        if self._sharpen_timer is not None:
+            self._sharpen_timer.cancel()
+        self._sharpen_timer = loop.call_later(
+            SHARPEN_DELAY, self._update_detail
+        )
 
     # ------------------------------------------------------------------
     # Rendering hooks
@@ -828,10 +1170,13 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
                 # this is also used around changes to catalogs, which do
                 # not, and bringing the display up to date can mean
                 # sending the image.
+                view_is_stale, self._view_is_stale = self._view_is_stale, False
                 if self._display_is_stale:
                     self._display_is_stale = False
                     for image_label in self._displayed_image_labels:
                         self._update_display(image_label)
+                elif view_is_stale:
+                    self._update_detail()
 
     def _render_image(self, image_label):
         """
@@ -865,10 +1210,24 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
         self._data = data.data if isinstance(data, NDData) else data
         self._wcs = info.wcs
 
+        self._whole_block = whole_image_block(
+            np.shape(self._data),
+            self._astro_im.viewer_size,
+            self._pixel_density,
+        )
+        # In the precision of the data, so that cuts and a stretch applied
+        # here are applied exactly; it is cut to float32 only to be sent.
+        if self._whole_block == 1:
+            self._whole = np.asarray(self._data)
+        else:
+            self._whole = block_mean(self._data, self._whole_block)
+
         # The front end still holds the image shown before. The viewport
         # (zoom/pan) is left untouched; it is owned by the
         # ``_apply_viewport`` hook.
         self._front_end_has_pixels = False
+        self._detail_part = None
+        self._detail_pixels = None
         self._update_display(image_label)
 
     def _apply_cuts(self, image_label):
@@ -932,8 +1291,10 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
         """
         if self._viewport_change_source_is_gui:
             # The GUI itself (a pan or zoom in the browser) generated this
-            # viewport change, so the front end is already up to date.
+            # viewport change, so the front end already has the view. What
+            # it may lack is a sharp picture of what the view now shows.
             self._viewport_change_source_is_gui = False
+            self._sharpen_when_view_settles()
             return
 
         # Get the viewport in pixel coordinates; the API layer handles all
@@ -950,6 +1311,11 @@ class ImageWidget(ipw.VBox, CursorInfoMixin, ImageViewerLogic):
             self._astro_im.set_size(viewport["fov"], direction="x")
         finally:
             self._updating_viewport = False
+
+        if self._batching:
+            self._view_is_stale = True
+        else:
+            self._update_detail()
 
     def _draw_catalog(self, catalog_label):
         """
