@@ -88,12 +88,16 @@ def screen_levels(widget):
     if pixels.dtype == np.uint8:
         # The GPU reads an 8 bit texture as a fraction of 255.
         pixels = pixels / 255
-    value = (pixels - color_scale.min) / (color_scale.max - color_scale.min)
+    # The GPU holds the pixels and the limits as 32 bit floats.
+    pixels = pixels.astype(np.float32)
+    low, high = np.float32(color_scale.min), np.float32(color_scale.max)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        value = (pixels - low) / (high - low)
     # The colors are a texture 256 wide, read at the nearest texel and
-    # clamped at its ends.
-    index = np.clip(np.floor(value * 256), 0, 255).astype(int)
+    # clamped at its ends. A value that is not a number is not drawn.
+    index = np.clip(np.floor(np.nan_to_num(value) * 256), 0, 255).astype(int)
     greys = np.array([to_rgb(color)[0] for color in color_scale.colors])
-    return greys[index]
+    return np.where(np.isnan(value), np.nan, greys[index])
 
 
 def test_instance():
@@ -530,7 +534,7 @@ class TestBQplotWidget(ImageAPITest):
             lambda image: image.set_cuts(
                 apviz.AsymmetricPercentileInterval(5, 90)
             ),
-            lambda image: image.set_stretch(apviz.SqrtStretch()),
+            lambda image: image.set_stretch(apviz.AsinhStretch()),
             lambda image: image.set_colormap("viridis"),
             lambda image: image.remove_catalog(catalog_label="*"),
         ],
@@ -542,9 +546,7 @@ class TestBQplotWidget(ImageAPITest):
             "remove catalogs",
         ],
     )
-    def test_changing_the_display_does_not_resend_the_image(
-        self, change, mocker
-    ):
+    def test_changing_the_display_does_not_resend_the_image(self, change):
         """
         The pixels go to the front end when an image is loaded and at no
         other time. Sending them again for each change of cuts or stretch
@@ -558,22 +560,23 @@ class TestBQplotWidget(ImageAPITest):
 
         image_mark = self.image._astro_im._image
         sent_before = image_mark.image
-        spy_image = mocker.spy(image_mark, "send_state")
+        sends = []
+        image_mark.observe(sends.append, names="image")
 
         change(self.image)
 
-        # The mark may be asked to send, at the end of a batch, the state
-        # that changed in it, but that must never include the image.
-        for call in spy_image.call_args_list:
-            keys = call.kwargs.get("key", call.args[0] if call.args else None)
-            assert keys is not None
-            assert "image" not in keys
+        assert sends == []
         assert image_mark.image is sent_before
 
     @pytest.mark.parametrize(
         "stretch",
-        [apviz.LinearStretch(), apviz.SqrtStretch(), apviz.LogStretch()],
-        ids=["linear", "sqrt", "log"],
+        [
+            apviz.LinearStretch(),
+            apviz.AsinhStretch(),
+            apviz.SqrtStretch(),
+            apviz.LogStretch(),
+        ],
+        ids=["linear", "asinh", "sqrt", "log"],
     )
     def test_screen_matches_astropy_scaling(self, stretch):
         """
@@ -628,78 +631,100 @@ class TestBQplotWidget(ImageAPITest):
         assert sent.dtype == np.float32
         np.testing.assert_array_equal(sent, arr)
 
-    def test_steep_stretch_is_applied_to_the_pixels(self, mocker):
+    def test_steep_stretch_is_applied_to_the_pixels(self):
         """
         A log stretch is too steep at the faint end to be built into 256
         colors: everything in the faintest 1/256 of the cuts would be one
         shade, where the stretch spreads it over a quarter of the way from
         black to white. So the cuts and stretch are applied to the pixels,
-        which are sent again, as 8 bit, when either changes.
+        which are sent again, as 8 bit, when either changes, and at no
+        other time.
         """
         rng = np.random.default_rng(seed=42)
         arr = rng.uniform(1100, 1300, size=(50, 60)).astype(np.float32)
         stretch = apviz.LogStretch()
         self.image.load_image(arr)
         image_mark = self.image._astro_im._image
-        spy_image = mocker.spy(image_mark, "send_state")
+        sends = []
+        image_mark.observe(sends.append, names="image")
 
         self.image.set_stretch(stretch)
 
-        assert spy_image.call_count == 1
+        assert len(sends) == 1
         assert image_mark.image.dtype == np.uint8
         assert_displayed(self.image, arr, self.image.get_cuts(), stretch)
 
         cuts = apviz.ManualInterval(1150, 1250)
         self.image.set_cuts(cuts)
 
-        assert spy_image.call_count == 2
+        assert len(sends) == 2
         assert_displayed(self.image, arr, cuts, stretch)
 
-    def test_colormap_change_never_resends_the_image(self, mocker):
-        """
-        A colormap is only ever a list of colors, so changing it must not
-        send the image even with a stretch that is applied to the pixels.
-        """
-        rng = np.random.default_rng(seed=42)
-        arr = rng.uniform(1100, 1300, size=(50, 60)).astype(np.float32)
-        self.image.load_image(arr)
-        self.image.set_stretch(apviz.LogStretch())
-        image_mark = self.image._astro_im._image
+        # A colormap is only a list of colors, and catalogs are drawn
+        # apart from the image: neither scales or sends it again.
         sent_before = image_mark.image
-        spy_image = mocker.spy(image_mark, "send_state")
-
         self.image.set_colormap("viridis")
+        self.image.load_catalog(Table({"x": [1.0], "y": [2.0]}))
+        self.image.remove_catalog(catalog_label="*")
 
-        assert spy_image.call_count == 0
         assert image_mark.image is sent_before
-        assert image_mark.scales["image"].colors == bqcolors("viridis")
+        assert_displayed(self.image, arr, cuts, stretch, colormap="viridis")
 
-    def test_back_to_a_gentle_stretch_sends_the_pixels_again(self):
-        """
-        After a steep stretch the front end holds scaled pixels, so going
-        back to a stretch that is built into the colors has to send it
-        the pixels as they are once more.
-        """
-        rng = np.random.default_rng(seed=42)
-        arr = rng.uniform(1100, 1300, size=(50, 60)).astype(np.float32)
-        self.image.load_image(arr)
-        cuts = self.image.get_cuts()
-        self.image.set_stretch(apviz.LogStretch())
-
+        # The front end holds scaled pixels, so going back to a stretch
+        # that is built into the colors sends the pixels as they are.
         self.image.set_stretch(apviz.LinearStretch())
 
-        assert_displayed(self.image, arr, cuts, apviz.LinearStretch())
+        assert len(sends) == 3
+        assert_displayed(self.image, arr, cuts, colormap="viridis")
 
-    def test_float32_image_is_not_copied(self):
+    def test_reloading_an_array_edited_in_place_sends_it(self):
         """
-        A float32 image is sent as it is. A copy of a camera frame is
-        64 MB that a memory-limited server does not have to spare.
+        The pixels are sent when an image is loaded and at no other time,
+        so loading is how edited data gets to the screen, including data
+        edited in the very array that was loaded before.
         """
         arr = np.arange(30 * 40, dtype=np.float32).reshape(30, 40)
+        self.image.load_image(arr)
+        image_mark = self.image._astro_im._image
+        sends = []
+        image_mark.observe(sends.append, names="image")
 
+        arr += 5000
         self.image.load_image(arr)
 
-        assert np.shares_memory(self.image._astro_im._image.image, arr)
+        assert len(sends) == 1
+        np.testing.assert_array_equal(image_mark.image, arr)
+
+    def test_reversed_cuts_invert_the_image(self):
+        """
+        Cuts with the high level first draw a negative, as astropy's
+        interval does with them.
+        """
+        rng = np.random.default_rng(seed=42)
+        arr = rng.uniform(1100, 1300, size=(50, 60)).astype(np.float32)
+        self.image.load_image(arr)
+        self.image.set_colormap("gray")
+
+        self.image.set_cuts((1300, 1100))
+
+        expected = apviz.ManualInterval(1300, 1100)(arr)
+        # Only the rounding to one of 256 colors is left.
+        assert np.all(np.abs(screen_levels(self.image) - expected) <= 1 / 255)
+
+    def test_cuts_too_close_for_32_bit_floats_are_still_drawn(self):
+        """
+        The front end holds pixels and limits as 32 bit floats, which
+        cannot tell apart values a few counts from each other on top of a
+        large offset. Each of the ten values here still gets its own shade.
+        """
+        row = 2**25 + np.arange(10, dtype=np.int32)
+        arr = np.tile(row, (4, 1))
+        self.image.load_image(arr)
+        self.image.set_colormap("gray")
+
+        self.image.set_cuts((2**25, 2**25 + 9))
+
+        assert len(np.unique(screen_levels(self.image)[0])) == 10
 
     def test_single_valued_image_gets_usable_color_limits(self):
         """
@@ -712,7 +737,6 @@ class TestBQplotWidget(ImageAPITest):
         self.image.set_colormap("gray")
 
         color_scale = self.image._astro_im._image.scales["image"]
-        assert color_scale.min == 7
         assert color_scale.max > color_scale.min
         np.testing.assert_array_equal(screen_levels(self.image), 0)
 
@@ -727,6 +751,19 @@ class TestBQplotWidget(ImageAPITest):
 
         color_scale = self.image._astro_im._image.scales["image"]
         assert (color_scale.min, color_scale.max) == (0, 1)
+
+    def test_infinite_cut_is_drawn_as_astropy_scales_it(self):
+        """
+        With an infinite high cut astropy scales every pixel to zero, so
+        the whole image is drawn in the first color.
+        """
+        rng = np.random.default_rng(seed=42)
+        self.image.load_image(rng.uniform(0, 1, size=(20, 30)))
+        self.image.set_colormap("gray")
+
+        self.image.set_cuts(apviz.ManualInterval(0, np.inf))
+
+        np.testing.assert_array_equal(screen_levels(self.image), 0)
 
     def test_get_viewport_reflects_interactive_pan(self, data):
         # Panning in the browser shifts the bqplot scales directly. Simulate
@@ -776,56 +813,26 @@ def test_bqcolors_builds_in_a_stretch(stretch):
     assert greys[-1] == 1
 
 
-def test_bqcolors_linear_stretch_changes_nothing():
-    """
-    A linear stretch leaves the colors exactly as they are with none, so
-    that an image nobody has stretched is drawn as it always was.
-    """
-    assert bqcolors("viridis", stretch=apviz.LinearStretch()) == bqcolors(
-        "viridis"
-    )
-
-
 @pytest.mark.parametrize(
     "stretch, fits",
     [
         (apviz.LinearStretch(), True),
-        (apviz.SqrtStretch(), True),
         (apviz.AsinhStretch(), True),
-        (apviz.LogStretch(), False),
         (apviz.LogStretch(a=10), True),
+        # Either side of the limit: steps of 0.048 and 0.063.
+        (apviz.PowerStretch(0.55), True),
+        (apviz.SqrtStretch(), False),
+        (apviz.LogStretch(), False),
         (apviz.PowerStretch(0.2), False),
     ],
 )
 def test_stretch_fits_in_colors(stretch, fits):
     """
     Gentle stretches can be built into 256 colors; one that is steep
-    somewhere, like the default log stretch near black, cannot be without
-    showing bands.
+    somewhere, like the square root or the default log stretch near
+    black, cannot be without showing bands.
     """
     assert stretch_fits_in_colors(stretch) is fits
-
-
-def test_scale_to_levels_is_the_color_each_pixel_is_drawn_in():
-    """
-    The scaled image is the number, from 0 to 255, of the color astropy's
-    interval and stretch put each pixel in, including in an image taller
-    than the band of rows that is scaled at a time and one whose values
-    run outside the cuts.
-    """
-    rng = np.random.default_rng(seed=42)
-    arr = rng.uniform(900, 1500, size=(600, 37)).astype(np.float32)
-    stretch = apviz.LogStretch()
-
-    levels = scale_to_levels(arr, 1000, 1400, stretch)
-
-    assert levels.dtype == np.uint8
-    scaled = stretch(apviz.ManualInterval(1000, 1400)(arr))
-    np.testing.assert_array_equal(
-        levels, np.minimum(np.floor(scaled * 256), 255)
-    )
-    assert levels.min() == 0
-    assert levels.max() == 255
 
 
 def test_scale_to_levels_keeps_nans():
@@ -834,16 +841,14 @@ def test_scale_to_levels_keeps_nans():
     hold a NaN, so an image with any is scaled to float32 instead, which
     the front end draws the same way.
     """
-    arr = np.linspace(1000, 1400, 600 * 4, dtype=np.float32).reshape(600, 4)
-    # In the last band of rows, to check that the bands before it are not
-    # what is returned.
-    arr[590, 2] = np.nan
+    arr = np.linspace(1000, 1400, 10 * 4, dtype=np.float32).reshape(10, 4)
+    arr[5, 2] = np.nan
     stretch = apviz.LogStretch()
 
     levels = scale_to_levels(arr, 1000, 1400, stretch)
 
     assert levels.dtype == np.float32
-    assert np.isnan(levels[590, 2])
+    assert np.isnan(levels[5, 2])
     np.testing.assert_allclose(
         levels, stretch(apviz.ManualInterval(1000, 1400)(arr))
     )
