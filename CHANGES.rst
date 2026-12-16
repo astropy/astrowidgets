@@ -3,17 +3,11 @@
 
 TBD -- First stable release.
 
+0.7.0 (2026-12-02)
+==================
+
 New Features
 ------------
-
-- The cursor-information readout (X/Y, RA/Dec, pixel value) is now shared
-  between the ginga and bqplot backends via
-  ``astrowidgets.cursor_info.CursorInfoMixin``. Both backends have a
-  ``cursor`` property (``'top'``, ``'bottom'``, or ``None``) and a new
-  ``sky_coordinate_format`` property that selects decimal degrees (the
-  default) or sexagesimal for the RA/Dec display. The ginga readout now
-  defaults to decimal degrees; set ``sky_coordinate_format`` to
-  ``'sexagesimal'`` for the previous display. [#222]
 
 - The bqplot ``ImageWidget`` no longer sends the whole image to the
   browser each time the cuts, stretch or colormap change. The pixels are
@@ -40,7 +34,22 @@ New Features
   coordinates, markers and the cursor readout are unchanged. A new
   ``pixel_density`` argument sets how many pixels are sent for each screen
   pixel of the viewer: the default is 1, and 2 gives a picture as sharp as
-  a high-density screen can show, at four times the data.
+  a high-density screen can show, at four times the data. [#246]
+
+0.6.0 (2026-07-26)
+==================
+
+New Features
+------------
+
+- The cursor-information readout (X/Y, RA/Dec, pixel value) is now shared
+  between the ginga and bqplot backends via
+  ``astrowidgets.cursor_info.CursorInfoMixin``. Both backends have a
+  ``cursor`` property (``'top'``, ``'bottom'``, or ``None``) and a new
+  ``sky_coordinate_format`` property that selects decimal degrees (the
+  default) or sexagesimal for the RA/Dec display. The ginga readout now
+  defaults to decimal degrees; set ``sky_coordinate_format`` to
+  ``'sexagesimal'`` for the previous display. [#222]
 
 Bug Fixes
 ---------
